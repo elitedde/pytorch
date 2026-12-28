@@ -6254,7 +6254,8 @@ def info_nce_loss(
     positive-key embeddings, using either cross-batch keys or an explicit shared
     set of negative keys. Pairs are aligned by index: ``positive_key[i]`` is the
     positive for ``query[i]``. Embeddings are L2-normalized internally along the
-    embedding dimension.
+    embedding dimension. Mixed floating-point inputs are promoted to a common
+    dtype before normalization.
 
     When ``negative_keys`` is given, every query is scored against its own
     positive and against the same shared set of :math:`M` negatives, which is the
@@ -6358,9 +6359,22 @@ def info_nce_loss(
 
     batch_size = query.shape[0]
 
-    # L2 normalize embeddings
-    query = normalize(query, p=2.0, dim=1)
-    positive_key = normalize(positive_key, p=2.0, dim=1)
+    dtype = torch.promote_types(query.dtype, positive_key.dtype)
+    if negative_keys is not None:
+        dtype = torch.promote_types(dtype, negative_keys.dtype)
+
+    def _normalize(x: Tensor) -> Tensor:
+        is_half = x.dtype == torch.float16
+        x = x.to(dtype)
+        if not is_half:
+            return normalize(x, p=2.0, dim=1)
+        # The default eps underflows in float16. Leave zero rows unchanged
+        # without clamping small nonzero norms.
+        norm = x.norm(p=2.0, dim=1, keepdim=True)
+        return x / norm.masked_fill(norm == 0, 1.0)
+
+    query = _normalize(query)
+    positive_key = _normalize(positive_key)
 
     if negative_keys is not None:
         if negative_keys.dim() != 2:
@@ -6372,7 +6386,7 @@ def info_nce_loss(
                 f"negative_keys embedding dim must match query, "
                 f"got {negative_keys.shape[1]} vs {query.shape[1]}"
             )
-        negative_keys = normalize(negative_keys, p=2.0, dim=1)
+        negative_keys = _normalize(negative_keys)
         # Positive similarities: (N, 1)
         positive_sim = (
             torch.sum(query * positive_key, dim=1, keepdim=True) / temperature

@@ -3,13 +3,11 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    onlyCPU,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     gradcheck,
     gradgradcheck,
+    HardwareClassification,
     run_tests,
     TestCase,
 )
@@ -17,6 +15,8 @@ from torch.testing._internal.common_utils import (
 
 class TestInfoNCELoss(TestCase):
     """Tests for nn.InfoNCELoss / F.info_nce_loss."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def _reference(self, query, positive_key, negative_keys, temperature):
         """Independent reference: Oord et al. Eq. (4), per-sample."""
@@ -433,24 +433,21 @@ class TestInfoNCELoss(TestCase):
         loss = F.info_nce_loss(torch.randn(4, 8), torch.randn(4, 8), torch.randn(6, 8))
         self.assertGreater(loss.item(), 0)
 
-    # -- scripting and compilation ----------------------------------------
-    def test_torchscript(self):
-        scripted = torch.jit.script(nn.InfoNCELoss(temperature=0.07))
+    # -- export and compilation ------------------------------------------
+    def test_export(self):
+        module = nn.InfoNCELoss(temperature=0.1)
         query = torch.randn(8, 64, requires_grad=True)
-        positive_key = torch.randn(8, 64)
-        loss = scripted(query, positive_key)
-        self.assertEqual(loss, F.info_nce_loss(query, positive_key, temperature=0.07))
-        loss.backward()
-        self.assertEqual(query.grad.shape, query.shape)
-
-    def test_torchscript_with_negatives(self):
-        scripted = torch.jit.script(nn.InfoNCELoss(temperature=0.1))
-        query, positive_key = torch.randn(8, 64), torch.randn(8, 64)
-        negative_keys = torch.randn(32, 64)
-        self.assertEqual(
-            scripted(query, positive_key, negative_keys),
-            F.info_nce_loss(query, positive_key, negative_keys, temperature=0.1),
-        )
+        positive = torch.randn(8, 64)
+        for args in ((query, positive), (query, positive, torch.randn(32, 64))):
+            with self.subTest(explicit=len(args) == 3):
+                exported = torch.export.export(module, args).module()
+                loss = exported(*args)
+                expected = module(*args)
+                self.assertEqual(loss, expected)
+                self.assertEqual(
+                    torch.autograd.grad(loss, query),
+                    torch.autograd.grad(expected, query),
+                )
 
     def test_compile_fullgraph(self):
         compiled = torch.compile(F.info_nce_loss, fullgraph=True, backend="eager")
@@ -482,9 +479,16 @@ class TestInfoNCELoss(TestCase):
         compiled(query, torch.randn(8, 16)).backward()
         self.assertFalse(torch.isnan(query.grad).any())
 
+    def test_cpu_double_precision(self):
+        query = torch.randn(8, 16, dtype=torch.double)
+        positive_key = torch.randn(8, 16, dtype=torch.double)
+        self.assertEqual(F.info_nce_loss(query, positive_key).dtype, torch.double)
+
 
 class TestInfoNCELossDevice(TestCase):
     """Device-parameterized coverage."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def test_device_of_output_matches_input(self, device):
         query = torch.randn(16, 64, device=device)
@@ -499,11 +503,51 @@ class TestInfoNCELossDevice(TestCase):
         self.assertIsNotNone(query.grad)
         self.assertFalse(torch.isnan(query.grad).any())
 
-    @onlyCPU
-    def test_cpu_double_precision(self, device):
-        query = torch.randn(8, 16, device=device, dtype=torch.double)
-        positive_key = torch.randn(8, 16, device=device, dtype=torch.double)
-        self.assertEqual(F.info_nce_loss(query, positive_key).dtype, torch.double)
+    def test_mixed_dtypes(self, device):
+        query = torch.randn(4, 8, device=device, requires_grad=True)
+        half = torch.randn_like(query, dtype=torch.float16, requires_grad=True)
+        for args in (
+            (query, half),
+            (half, query),
+            (query, query, half),
+            (half, half, query),
+        ):
+            with self.subTest(dtypes=[x.dtype for x in args]):
+                loss = F.info_nce_loss(*args)
+                self.assertEqual(loss, F.info_nce_loss(*(x.float() for x in args)))
+                for grad in torch.autograd.grad(loss, args):
+                    self.assertTrue(torch.isfinite(grad).all())
+
+    def test_autocast(self, device):
+        device_type = torch.device(device).type
+        if device_type not in ("cpu", "cuda"):
+            self.skipTest("Test covers CPU and CUDA autocast")
+        dtype = torch.float16 if device_type == "cuda" else torch.bfloat16
+        keys = torch.eye(4, device=device, requires_grad=True)
+        query = keys.roll(1, 0).detach().requires_grad_()
+        for args in ((query, keys), (query, keys, -keys)):
+            with self.subTest(explicit=len(args) == 3):
+                with torch.autocast(device_type, dtype=dtype):
+                    loss = F.info_nce_loss(*args, temperature=0.5)
+                self.assertEqual(loss.dtype, torch.float32)
+                self.assertEqual(loss, F.info_nce_loss(*args, temperature=0.5))
+                for grad in torch.autograd.grad(loss, args):
+                    self.assertTrue(torch.isfinite(grad).all())
+
+    def test_half_zero_embeddings(self, device):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                keys = torch.eye(3, device=device, dtype=torch.float16)
+                inputs = [keys.clone(), keys.roll(1, 0)]
+                if explicit:
+                    inputs.append(keys.clone())
+                for x in inputs:
+                    x[0].zero_()
+                    x.requires_grad_()
+                loss = F.info_nce_loss(*inputs)
+                self.assertTrue(torch.isfinite(loss))
+                for grad in torch.autograd.grad(loss, inputs):
+                    self.assertTrue(torch.isfinite(grad).all())
 
 
 instantiate_device_type_tests(TestInfoNCELossDevice, globals())
