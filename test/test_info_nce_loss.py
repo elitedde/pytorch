@@ -3,11 +3,16 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    dtypesIfMPS,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_utils import (
     gradcheck,
     gradgradcheck,
     HardwareClassification,
+    parametrize,
     run_tests,
     TestCase,
 )
@@ -548,6 +553,68 @@ class TestInfoNCELossDevice(TestCase):
                 self.assertTrue(torch.isfinite(loss))
                 for grad in torch.autograd.grad(loss, inputs):
                     self.assertTrue(torch.isfinite(grad).all())
+
+    @parametrize("scale", [1e-5, 60000.0])
+    @parametrize("explicit", [False, True])
+    def test_half_normalization_extreme_scales(self, device, scale, explicit):
+        keys = torch.tensor([[1.0, 1.0], [1.0, -0.5]], device=device)
+        inputs = [
+            (keys.roll(1, 0) * scale).half().requires_grad_(),
+            (keys * scale).half().requires_grad_(),
+        ]
+        if explicit:
+            inputs.append((-keys * scale).half().requires_grad_())
+        actual = F.info_nce_loss(*inputs, temperature=0.5)
+        normalized = [
+            F.normalize(x.to(device="cpu", dtype=torch.float64), dim=1).to(
+                device=device, dtype=torch.float16
+            )
+            for x in inputs
+        ]
+        query, positive = normalized[:2]
+        if explicit:
+            logits = torch.cat(
+                [
+                    (query * positive).sum(1, keepdim=True),
+                    query @ normalized[2].t(),
+                ],
+                dim=1,
+            ) / 0.5
+            targets = torch.zeros(2, dtype=torch.long, device=device)
+        else:
+            logits = query @ positive.t() / 0.5
+            targets = torch.arange(2, device=device)
+        expected = F.cross_entropy(logits, targets)
+        self.assertEqual(actual, expected)
+        actual_grads = torch.autograd.grad(actual, inputs)
+        expected_grads = torch.autograd.grad(expected, inputs)
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            self.assertTrue(torch.isfinite(actual_grad).all())
+            self.assertEqual(actual_grad, expected_grad)
+
+    @dtypes(torch.float32, torch.float64)
+    @dtypesIfMPS(torch.float32)
+    @parametrize("explicit", [False, True])
+    def test_mixed_zero_inputs_match_promotion(self, device, dtype, explicit):
+        query = torch.tensor(
+            [[0.0, 0.0], [1.0, 0.0]],
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+        positive = torch.eye(2, device=device, dtype=dtype, requires_grad=True)
+        inputs = [query, positive]
+        if explicit:
+            inputs.append((-torch.eye(2, device=device)).half().requires_grad_())
+        actual = F.info_nce_loss(*inputs, temperature=1.0)
+        expected = F.info_nce_loss(*(x.to(dtype) for x in inputs), temperature=1.0)
+        self.assertEqual(actual.dtype, dtype)
+        self.assertEqual(actual, expected)
+        # A true gradient outside the half range overflows in both paths.
+        self.assertEqual(
+            torch.autograd.grad(actual, inputs),
+            torch.autograd.grad(expected, inputs),
+        )
 
 
 instantiate_device_type_tests(TestInfoNCELossDevice, globals())

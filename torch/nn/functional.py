@@ -6364,14 +6364,15 @@ def info_nce_loss(
         dtype = torch.promote_types(dtype, negative_keys.dtype)
 
     def _normalize(x: Tensor) -> Tensor:
-        is_half = x.dtype == torch.float16
+        is_half = dtype == torch.float16
         x = x.to(dtype)
         if not is_half:
             return normalize(x, p=2.0, dim=1)
         # The default eps underflows in float16. Leave zero rows unchanged
         # without clamping small nonzero norms.
+        x = x.float()
         norm = x.norm(p=2.0, dim=1, keepdim=True)
-        return x / norm.masked_fill(norm == 0, 1.0)
+        return (x / norm.masked_fill(norm == 0, 1.0)).to(dtype)
 
     query = _normalize(query)
     positive_key = _normalize(positive_key)
